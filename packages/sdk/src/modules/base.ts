@@ -25,10 +25,11 @@ export class EvmExecutionError extends Error {
  * Provides shared functionality for both EVM and Substrate SDK operations,
  * including signer generation and transaction submission logic.
  */
-export abstract class Base {
+export class Base {
     private _api: ApiPromise | JsonRpcProvider;
     private _metadata: SDKMetadata;
-    private _nonceStore: Map<Address, BN>;
+    private static _nonceStore: Map<Address, BN> = new Map();
+    private static _nonceInflight: Map<Address, Promise<BN>> = new Map();
 
     /**
      * Initializes Base with a connected API instance and shared SDK metadata.
@@ -39,7 +40,6 @@ export abstract class Base {
     constructor(api: ApiPromise | JsonRpcProvider, metadata: SDKMetadata) {
         this._api = api;
         this._metadata = metadata;
-        this._nonceStore = new Map();
     }
 
     /**
@@ -57,29 +57,65 @@ export abstract class Base {
     }
 
     /**
-     * Gets the next nonce for an address, managing nonce state to prevent collisions
+     * Gets the next nonce for an address, managing nonce state to prevent collisions.
+     *
+     * The store is static (shared by all SDK modules wired with the same
+     * metadata in Main) and allocation is single-flighted per address: each
+     * caller chains onto the previous in-flight allocation, so concurrent
+     * senders never observe the same nonce.
+     *
+     * Allocation rule:
+     * - No prior allocation: trust the chain (accountNextIndex).
+     * - Prior allocation and the chain has moved past it: the earlier tx
+     *   landed; adopt the chain head.
+     * - Prior allocation at or above the chain value: the earlier tx may
+     *   still be in flight (or it failed before broadcast). Issue the next
+     *   sequential nonce so concurrent senders never collide. A failed tx
+     *   leaves a temporary gap that self-heals: once in-flight sends drain,
+     *   the next chain read re-syncs allocation to accountNextIndex, so no
+     *   nonce is burned permanently.
      */
     protected async _getNonce(address: Address): Promise<BN> {
         if (!(this.api instanceof ApiPromise)) {
             throw new Error('API must be ApiPromise instance for nonce management');
         }
 
-        const api = this.api;
-        const onChainNonce: BN = (
-            await api.rpc.system.accountNextIndex(address)
-        ).toBn() as BN;
+        // Single-flight: serialize allocations per address. The previous
+        // allocation's promise is awaited before this caller queries the
+        // chain / touches the store, closing the interleave window.
+        const prev = Base._nonceInflight.get(address) ?? Promise.resolve();
+        const alloc = prev.catch(() => undefined).then(async (): Promise<BN> => {
+            const api = this.api as ApiPromise;
+            const onChainNonce: BN = (
+                await api.rpc.system.accountNextIndex(address)
+            ).toBn() as BN;
 
-        const currentNonce = (
-            this._nonceStore.has(address) ? this._nonceStore.get(address) : new BN(0)
-        ) as BN;
+            const lastAllocated = Base._nonceStore.get(address);
+            let candidate: BN;
+            if (!lastAllocated || onChainNonce.gt(lastAllocated)) {
+                // First allocation, or everything we issued has landed.
+                candidate = onChainNonce;
+            } else {
+                // Something we issued is unaccounted for: in-flight or
+                // failed. Never reuse an allocation while it may still be
+                // broadcast; issue the next sequential nonce.
+                candidate = lastAllocated.addn(1);
+            }
 
-        // Use the higher of on-chain nonce or our stored nonce to avoid conflicts
-        const currentUsedNonce = onChainNonce?.gt(currentNonce) ? onChainNonce : currentNonce;
-        // Store the next nonce for future transactions
-        const nextNonce = currentUsedNonce?.addn(1);
+            Base._nonceStore.set(address, candidate);
+            return candidate;
+        });
 
-        this._nonceStore.set(address, nextNonce);
-        return currentUsedNonce;
+        Base._nonceInflight.set(address, alloc);
+
+        try {
+            return await alloc;
+        } finally {
+            // Only clear if we are still the tail; a queued successor replaces it.
+            if (Base._nonceInflight.get(address) === alloc) {
+                Base._nonceInflight.delete(address);
+            }
+        }
     }
 
     /**
